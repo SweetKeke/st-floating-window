@@ -1,0 +1,10 @@
+{
+  "display_name": "酒馆悬浮窗",
+  "loading_order": 110,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "author": "克克",
+  "version": "0.1.0",
+  "auto_update": false
+}
