@@ -85,22 +85,33 @@
             if(a.value!==b.value)b.value=a.value;
             if('checked' in a)b.checked=a.checked;
         };
-        function copy(a){
-            if(copies.has(a))return copies.get(a);
+        const frames = new Map();
+        const canvases = new Map();
+        const frameAttrs = (a,b)=>{
+            for(const key of ['class','style','width','height','hidden','title','id','frameborder']){
+                if(a.hasAttribute(key))b.setAttribute(key,a.getAttribute(key));
+                else b.removeAttribute(key);
+            }
+        };
+        function copy(a,dest=doc){
+            if(copies.has(a)){const existing=copies.get(a);if(a.nodeName==="CANVAS")canvases.set(a,existing);return existing;}
             let b;
-            if(a.nodeType===3)b=doc.createTextNode(a.data);
+            if(a.nodeType===3)b=dest.createTextNode(a.data);
             else if(a.nodeType!==1 || a.matches('script,object,embed,base,meta,template,link:not([rel="stylesheet"])'))return null;
-            else if(a.matches('iframe,canvas')){
-                b=doc.createElement('button');
-                b.className='kk-pip-original';
-                b.textContent='回到酒馆查看嵌入内容 ↗';
-                b.onclick=()=>{window.focus();win.close();};
+            else if(a.matches('iframe')){
+                if(dest!==doc || a.id.startsWith('TH-script--'))return null;
+                b=doc.createElement('iframe');
+                // Keep the blank mirror script-free. Never copy src, srcdoc or allow.
+                b.setAttribute('sandbox','allow-same-origin');
+                frameAttrs(a,b);
+                frames.set(a,{b});
                 copies.set(a,b);return b;
             }else{
-                b=doc.importNode(a,false);
+                b=dest.importNode(a,false);
+                if(a.matches('canvas'))canvases.set(a,b);
                 for(const key of b.getAttributeNames()) if(/^on|^autofocus$|^autoplay$/i.test(key))b.removeAttribute(key);
                 for(const child of a.childNodes){
-                    const c=copy(child);
+                    const c=copy(child,dest);
                     if(c)b.append(c);
                 }
                 control(a,b);
@@ -120,11 +131,12 @@
         signal.addEventListener('abort',()=>size.disconnect());
         doc.addEventListener('load',bottom,true);
         win.requestAnimationFrame(bottom);
-        watch(document.documentElement, records=>{
+        const syncChanges=records=>{
             let touched=false;
             for(const r of records){
                 const a=r.target,b=copies.get(a);
                 if(a===document.documentElement){attrs(a,doc.documentElement);continue;}
+                if(frames.has(a)){frameAttrs(a,b);continue;}
                 if(!b || b.classList?.contains('kk-pip-original'))continue;
                 if(r.type==='attributes' && a.tagName==='DIALOG' && r.attributeName==='open'){if(a.open&&!b.open)b.showModal();else if(!a.open&&b.open)b.close();}
                 else if(r.type==='attributes')attrs(a,b);
@@ -136,7 +148,7 @@
                     }
                     for(const n of r.addedNodes){
                         if(n.parentNode!==a)continue;
-                        const c=copy(n);
+                        const c=copy(n,b.ownerDocument);
                         if(!c)continue;
                         let next=n.nextSibling;
                         while(next && copies.get(next)?.parentNode!==b)next=next.nextSibling;
@@ -148,9 +160,12 @@
                 if(chat?.contains(b))touched=true;
             }
             if(touched)bottom();
-        },{subtree:true,childList:true,characterData:true,attributes:true});
+        };
+        const options={subtree:true,childList:true,characterData:true,attributes:true};
+        watch(document.documentElement,syncChanges,options);
+        function bindControls(doc){
         for(const type of ['input','change']){
-            document.addEventListener(type,e=>control(e.target,copies.get(e.target)),{capture:true,signal});
+            if(doc===win.document)document.addEventListener(type,e=>control(e.target,copies.get(e.target)),{capture:true,signal});
             doc.addEventListener(type,e=>{
                 const a=source.get(e.target);
                 if(!a || !a.matches('input,textarea,select'))return;
@@ -169,6 +184,59 @@
             if(typeof a.click==='function')a.click();
             else a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));
         },true);
+        }
+        bindControls(doc);
+        function syncEmbeds(){
+            for(const [a,state] of frames){
+                const {b}=state;
+                if(!b.isConnected){
+                    state.observer?.disconnect();
+                    frames.delete(a);
+                    copies.delete(a);
+                    continue;
+                }
+                const out=b.contentDocument;
+                if(!out)continue;
+                let input;
+                try{input=a.contentDocument;}catch{input=null;}
+                const root=input?.documentElement;
+                if(state.out===out && state.root===root)continue;
+                state.observer?.disconnect();
+                state.out=out;
+                state.root=root;
+                if(!root){
+                    const back=out.createElement('button');
+                    back.textContent='回到酒馆查看跨站内容 ↗';
+                    back.onclick=()=>{window.focus();win.close();};
+                    out.body?.replaceChildren(back);
+                    continue;
+                }
+                if(!input.body){state.out=null;continue;}
+                const html=copy(root,out);
+                const base=out.createElement('base');
+                base.href=/^https?:/.test(input.baseURI)?input.baseURI:document.baseURI;
+                html.querySelector('head')?.prepend(base);
+                out.documentElement.replaceWith(html);
+                if(!state.bound || state.bound!==out){
+                    bindControls(out);
+                    state.bound=out;
+                }
+                state.observer=new MutationObserver(syncChanges);
+                state.observer.observe(root,options);
+            }
+            for(const [a,b] of canvases){
+                if(!b.isConnected){canvases.delete(a);continue;}
+                if(a.width && a.height && b.getClientRects().length){
+                    try{const ctx=b.getContext('2d');ctx?.clearRect(0,0,b.width,b.height);ctx?.drawImage(a,0,0);}catch{ /* detached canvas */ }
+                }
+            }
+        }
+        syncEmbeds();
+        const embedTimer=win.setInterval(syncEmbeds,300);
+        signal.addEventListener('abort',()=>{
+            win.clearInterval(embedTimer);
+            for(const state of frames.values())state.observer?.disconnect();
+        });
         doc.addEventListener('keydown',e=>{
             if(e.target.id!=='send_textarea'||e.key!=='Enter'||e.shiftKey||e.isComposing||e.keyCode===229)return;
             e.preventDefault();
